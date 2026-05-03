@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
-	"github.com/diftappdev/libpackage/adminshield"
+	"github.com/PlatformCore/middleware/adminshield"
 	"github.com/gin-gonic/gin"
 
 	"dift_userinfo_go/user-incentive-history-service/config"
@@ -15,13 +17,17 @@ import (
 	"dift_userinfo_go/user-incentive-history-service/handler"
 	httpadapter "dift_userinfo_go/user-incentive-history-service/internal/adapter/http"
 	kafkaAdapter "dift_userinfo_go/user-incentive-history-service/internal/adapter/kafka"
+	natsadmin "dift_userinfo_go/user-incentive-history-service/internal/adapter/nats_admin"
 	repository "dift_userinfo_go/user-incentive-history-service/internal/adapter/repository"
 	kafkaInfra "dift_userinfo_go/user-incentive-history-service/internal/integration/kafka"
 	"dift_userinfo_go/user-incentive-history-service/internal/service"
+	"dift_userinfo_go/user-incentive-history-service/internal/servicecore"
 	eventing "dift_userinfo_go/user-incentive-history-service/internal/servicecore/eventing"
+	"github.com/nats-io/nats.go"
 )
 
 func main() {
+	_ = servicecore.NewEngineUnifiedBundle(servicecore.LoadEngineUnifiedConfigFromEnv("user-insentive-history"))
 	configPath := os.Getenv("CONFIG_PATH")
 	if configPath == "" {
 		configPath = "config/config.yaml"
@@ -55,6 +61,26 @@ func main() {
 	defer consumer.Close()
 	go consumer.Consume(reliableConsumer.Wrap(context.Background(), cfg.Kafka.IncentiveTopic, consumerAdapter.Handle))
 
+	if natsURL := strings.TrimSpace(os.Getenv("NATS_URL")); natsURL != "" {
+		nc, err := nats.Connect(natsURL)
+		if err != nil {
+			log.Printf("nats_connect_failed: %v", err)
+		} else {
+			subject := strings.TrimSpace(os.Getenv("ADMIN_CONTROL_SUBJECT"))
+			if subject == "" {
+				subject = "admin.control.user-insentive-history.command"
+			}
+			err = natsadmin.Subscribe(context.Background(), nc, subject, func(ctx context.Context, cmd natsadmin.Command) error {
+				log.Printf("admin_nats_command action=%s idempotency=%s", cmd.Action, cmd.IdempotencyKey)
+				return nil
+			})
+			if err != nil {
+				log.Printf("nats_admin_subscribe_failed subject=%s err=%v", subject, err)
+			}
+			defer nc.Close()
+		}
+	}
+
 	mw := httpadapter.NewMiddlewareSet("user-insentive-history")
 	r := gin.Default()
 	r.Use(
@@ -71,6 +97,24 @@ func main() {
 	})
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "ok"})
+	})
+	r.POST("/internal/admin/control", func(c *gin.Context) {
+		secret := strings.TrimSpace(os.Getenv("ADMIN_CONTROL_SHARED_SECRET"))
+		if secret != "" && c.GetHeader("X-Admin-Secret") != secret {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		var req map[string]any
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
+			return
+		}
+		action, _ := req["action"].(string)
+		if strings.TrimSpace(action) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "action_required"})
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{"accepted": true, "service": "user-insentive-history", "action": action})
 	})
 	go func() {
 		if err := r.Run(":" + httpPort); err != nil {
